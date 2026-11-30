@@ -6,6 +6,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { AlertCircle, Clock, Zap } from "lucide-react";
+import { authClient } from "@/lib/auth-client";
 
 interface LimitWarningProps {
   onDismiss: () => void;
@@ -21,7 +22,70 @@ function formatTime(ms: number): string {
   return `${s}s`;
 }
 
+async function isPriorityUser(email: string): Promise<boolean> {
+  try {
+    const res = await fetch("https://xcdn.in/AMS/PriorityUsers.json");
+    if (!res.ok) return false;
+
+    const data = await res.json();
+    const usersList: unknown[] = Array.isArray(data)
+      ? data
+      : Array.isArray(data?.users)
+        ? data.users
+        : [];
+
+    return usersList.some((item) => {
+      if (typeof item === "string") {
+        return item.toLowerCase() === email.toLowerCase();
+      }
+      if (
+        item &&
+        typeof item === "object" &&
+        "email" in item &&
+        typeof (item as { email: unknown }).email === "string"
+      ) {
+        return (
+          (item as { email: string }).email.toLowerCase() ===
+          email.toLowerCase()
+        );
+      }
+      return false;
+    });
+  } catch {
+    return false;
+  }
+}
+
+export function usePriorityCheck(initialEmail?: string) {
+  const { data: session } = authClient.useSession();
+  const unlockUnlimited = useLimitStore((s) => s.unlockUnlimited);
+  const unlimitedUnlocked = useLimitStore((s) => s.unlimitedUnlocked);
+
+  useEffect(() => {
+    const userEmail = initialEmail || session?.user?.email;
+    if (!userEmail || unlimitedUnlocked) return;
+
+    let cancelled = false;
+
+    isPriorityUser(userEmail).then((isPriority) => {
+      if (isPriority && !cancelled) {
+        unlockUnlimited();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [initialEmail, session?.user?.email, unlimitedUnlocked, unlockUnlimited]);
+}
+
+export function PriorityChecker({ email }: { email?: string }) {
+  usePriorityCheck(email);
+  return null;
+}
+
 export function LimitWarning({ onDismiss }: LimitWarningProps) {
+  usePriorityCheck();
   const freeLimit = useLimitStore((s) => s.freeLimit);
   const unlockUnlimited = useLimitStore((s) => s.unlockUnlimited);
   const getRemainingTime = useLimitStore((s) => s.getRemainingTime);
@@ -30,12 +94,13 @@ export function LimitWarning({ onDismiss }: LimitWarningProps) {
   const windowHours = WINDOW_DURATION / (60 * 60 * 1000);
 
   const [countdown, setCountdown] = useState<number | null>(null);
-  const [remainingTime, setRemainingTime] = useState<number>(0);
+  const [remainingTime, setRemainingTime] = useState<number>(() =>
+    getRemainingTime(),
+  );
   const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const timeTickRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
-    setRemainingTime(getRemainingTime());
     timeTickRef.current = setInterval(() => {
       setRemainingTime(getRemainingTime());
     }, 1000);
@@ -69,6 +134,10 @@ export function LimitWarning({ onDismiss }: LimitWarningProps) {
       if (intervalRef.current) clearInterval(intervalRef.current);
     };
   }, [countdown, unlockUnlimited, onDismiss]);
+
+  if (unlimitedUnlocked) {
+    return null;
+  }
 
   return (
     <div

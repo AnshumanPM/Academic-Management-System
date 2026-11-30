@@ -16,6 +16,7 @@ import DashboardHeader from "@/components/dashboard-header";
 import AnnouncementBar from "@/components/announcement-bar";
 import AntiAdblocker from "@/components/ads/anti-adblocker";
 import AdsViewer from "@/components/ads/ads-viewer";
+import { PriorityChecker } from "@/components/limit-warning";
 
 export const dynamic = "force-dynamic";
 
@@ -43,6 +44,7 @@ export default async function DashboardLayout({
       <AppSidebar navItems={navItems} user={sidebarUser} />
 
       <SidebarInset>
+        <PriorityChecker email={sidebarUser.email} />
         <AntiAdblocker />
         <AnnouncementBar />
         <DashboardHeader />
