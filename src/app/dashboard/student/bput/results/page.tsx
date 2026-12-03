@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
 import { useLimitStore } from "@/store/useLimitStore";
+import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -262,7 +263,21 @@ export default function Results() {
         doOperation();
         setStudentInfo(studentData.data);
         setResultData(gradesData.data);
+        trackResultCheck({
+          board: "bput",
+          checkType: "results",
+          semester: semId,
+          examSession: session,
+          status: "success",
+        });
       } else {
+        trackResultCheck({
+          board: "bput",
+          checkType: "results",
+          semester: semId,
+          examSession: session,
+          status: "error",
+        });
         setError(
           gradesData.detail?.[0]?.msg ||
             studentData.detail?.[0]?.msg ||
@@ -270,6 +285,13 @@ export default function Results() {
         );
       }
     } catch {
+      trackResultCheck({
+        board: "bput",
+        checkType: "results",
+        semester: semId,
+        examSession: session,
+        status: "error",
+      });
       setError("Failed to fetch result");
     } finally {
       setLoading(false);

@@ -3,6 +3,7 @@
 import { useState, useEffect } from "react";
 import axios from "axios";
 import { useLimitStore } from "@/store/useLimitStore";
+import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -146,10 +147,31 @@ export default function Results() {
       if (data.status === 200) {
         doOperation();
         setResultData(data.data);
+        trackResultCheck({
+          board: "sctevt",
+          checkType: "results",
+          semester: sem,
+          examSession: examCode,
+          status: "success",
+        });
       } else {
+        trackResultCheck({
+          board: "sctevt",
+          checkType: "results",
+          semester: sem,
+          examSession: examCode,
+          status: "error",
+        });
         setError(data.detail?.[0]?.msg || "Failed to fetch result");
       }
     } catch {
+      trackResultCheck({
+        board: "sctevt",
+        checkType: "results",
+        semester: sem,
+        examSession: examCode,
+        status: "error",
+      });
       setError("Failed to fetch result");
     } finally {
       setLoading(false);
