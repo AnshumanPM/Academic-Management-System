@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import axios from "axios";
 import { useLimitStore } from "@/store/useLimitStore";
+import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -190,13 +191,21 @@ export default function MarksheetPage() {
       doOperation();
       setFetchProgress("");
 
+      const examSession = effectiveCodes["06"] ?? "";
+
       if (!lastStudentInfo) {
+        trackResultCheck({
+          board: "sctevt",
+          checkType: "provisional_marksheet",
+          semester: "all",
+          examSession,
+          status: "error",
+        });
         setError("No result data found for this registration number.");
         return;
       }
 
       const overriddenSems = new Set(Object.keys(examCodeOverrides));
-      const examSession = effectiveCodes["06"] ?? "";
 
       setProvisionalData({
         semData,
@@ -204,7 +213,21 @@ export default function MarksheetPage() {
         examSession,
         overriddenSems,
       });
+      trackResultCheck({
+        board: "sctevt",
+        checkType: "provisional_marksheet",
+        semester: "all",
+        examSession,
+        status: "success",
+      });
     } catch {
+      trackResultCheck({
+        board: "sctevt",
+        checkType: "provisional_marksheet",
+        semester: "all",
+        examSession: effectiveCodes["06"] ?? "",
+        status: "error",
+      });
       setError("Failed to fetch results. Please try again.");
     } finally {
       setLoading(false);

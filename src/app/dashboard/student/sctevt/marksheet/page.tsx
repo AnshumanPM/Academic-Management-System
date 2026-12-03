@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import axios from "axios";
 import { useLimitStore } from "@/store/useLimitStore";
+import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
@@ -163,10 +164,31 @@ export default function MarksheetPage() {
           examLabel,
           semester: semLabel[sem],
         });
+        trackResultCheck({
+          board: "sctevt",
+          checkType: "marksheet",
+          semester: sem,
+          examSession: selectedExamCode,
+          status: "success",
+        });
       } else {
+        trackResultCheck({
+          board: "sctevt",
+          checkType: "marksheet",
+          semester: sem,
+          examSession: selectedExamCode,
+          status: "error",
+        });
         setError(data.detail?.[0]?.msg || "Failed to fetch result");
       }
     } catch {
+      trackResultCheck({
+        board: "sctevt",
+        checkType: "marksheet",
+        semester: sem,
+        examSession: selectedExamCode,
+        status: "error",
+      });
       setError("Failed to fetch result");
     } finally {
       setLoading(false);
