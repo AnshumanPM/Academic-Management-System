@@ -39,6 +39,71 @@ function SidebarProvider({
   children,
   ...props
 }: React.ComponentProps<typeof SidebarPrimitive.Provider>) {
+  React.useEffect(() => {
+    const syncHighlights = () => {
+      const targets = new Set<HTMLElement>(
+        document.querySelectorAll<HTMLElement>(
+          '[data-sidebar="menu-button"][aria-expanded="true"], [data-sidebar="menu-button"][data-state="open"], [data-sidebar="menu-button"]:focus, [data-sidebar="menu-button"]:hover, [data-sidebar="menu-sub-button"]:focus, [data-sidebar="menu-sub-button"]:hover',
+        ),
+      );
+      const highlights: HTMLElement[] = [];
+      for (const h of document.querySelectorAll<HTMLElement>(
+        '[data-slot="trigger-highlight"]',
+      )) {
+        const btn = h.parentElement?.querySelector<HTMLElement>(
+          ':scope > [data-sidebar="menu-button"], :scope > [data-sidebar="menu-sub-button"]',
+        );
+        if (btn) {
+          if (!h.hasAttribute("data-leaving")) {
+            targets.add(btn);
+          }
+          highlights.push(h);
+          const prevBg = btn.style.getPropertyValue("background-color");
+          const prevPrio = btn.style.getPropertyPriority("background-color");
+          btn.style.removeProperty("background-color");
+          let nextBg = getComputedStyle(btn).backgroundColor;
+          if (prevBg) {
+            btn.style.setProperty("background-color", prevBg, prevPrio);
+          }
+          if (!nextBg || nextBg === "rgba(0, 0, 0, 0)" || nextBg === "transparent") {
+            nextBg = getComputedStyle(btn).getPropertyValue("--sidebar-accent").trim();
+          }
+          h.style.setProperty("transition", "none", "important");
+          if (nextBg) {
+            h.style.backgroundColor = nextBg;
+          }
+          void getComputedStyle(h).backgroundColor;
+        }
+      }
+      for (const el of targets) {
+        const hadPressed = el.hasAttribute("data-pressed");
+        const prev = el.getAttribute("data-pressed");
+        el.setAttribute("data-pressed", prev === "true" ? "false" : "true");
+        if (hadPressed && prev !== null) {
+          el.setAttribute("data-pressed", prev);
+        } else {
+          el.removeAttribute("data-pressed");
+        }
+      }
+      if (highlights.length) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            for (const h of highlights) {
+              h.style.removeProperty("transition");
+            }
+          });
+        });
+      }
+    };
+
+    const observer = new MutationObserver(syncHighlights);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <SidebarPrimitive.Provider
       data-slot="sidebar-wrapper"
@@ -388,7 +453,7 @@ function SidebarMenuItem({ className, ...props }: React.ComponentProps<"li">) {
 }
 
 const sidebarMenuButtonVariants = cva(
-  "peer/menu-button flex w-full items-center gap-2 overflow-hidden rounded-md p-2 text-left text-sm outline-hidden ring-sidebar-ring transition-[width,height,padding,color] hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 group-has-data-[sidebar=menu-action]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-sidebar-accent data-[active=true]:font-medium data-[active=true]:text-sidebar-accent-foreground data-[state=open]:hover:bg-sidebar-accent data-[state=open]:hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:p-2! [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
+  "peer/menu-button flex w-full items-center gap-2 overflow-hidden rounded-md p-2 text-left text-sm outline-hidden ring-sidebar-ring transition-[width,height,padding] hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-2 active:bg-sidebar-accent active:text-sidebar-accent-foreground disabled:pointer-events-none disabled:opacity-50 group-has-data-[sidebar=menu-action]/menu-item:pr-8 aria-disabled:pointer-events-none aria-disabled:opacity-50 data-[active=true]:bg-sidebar-accent data-[active=true]:font-medium data-[active=true]:text-sidebar-accent-foreground data-[state=open]:hover:bg-sidebar-accent data-[state=open]:hover:text-sidebar-accent-foreground group-data-[collapsible=icon]:size-8! group-data-[collapsible=icon]:p-2! [&>span:last-child]:truncate [&>svg]:size-4 [&>svg]:shrink-0",
   {
     variants: {
       variant: {
