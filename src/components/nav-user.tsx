@@ -1,5 +1,6 @@
 "use client";
 
+import * as React from "react";
 import { ChevronsUpDown, LogOut, User } from "lucide-react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
@@ -34,6 +35,77 @@ export function NavUser({
 }) {
   const { isMobile } = useSidebar();
 
+  React.useEffect(() => {
+    const syncHighlights = () => {
+      const items = new Set<HTMLElement>();
+      const highlights: HTMLElement[] = [];
+      for (const h of document.querySelectorAll<HTMLElement>(
+        '[data-nav-user-menu] [data-slot="item-highlight"]',
+      )) {
+        const el = h.parentElement;
+        if (el) {
+          if (!h.hasAttribute("data-leaving")) {
+            items.add(el);
+          }
+          highlights.push(h);
+          const prevBg = el.style.getPropertyValue("background-color");
+          const prevPrio = el.style.getPropertyPriority("background-color");
+          el.style.removeProperty("background-color");
+          let nextBg = getComputedStyle(el).backgroundColor;
+          if (prevBg) {
+            el.style.setProperty("background-color", prevBg, prevPrio);
+          }
+          if (!nextBg || nextBg === "rgba(0, 0, 0, 0)" || nextBg === "transparent") {
+            nextBg = getComputedStyle(el).getPropertyValue("--accent").trim();
+          }
+          h.style.setProperty("transition", "none", "important");
+          if (nextBg) {
+            h.style.backgroundColor = nextBg;
+          }
+          void getComputedStyle(h).backgroundColor;
+        }
+      }
+      for (const el of document.querySelectorAll<HTMLElement>(
+        "[data-nav-user-menu] [data-highlighted]",
+      )) {
+        items.add(el);
+      }
+      for (const el of items) {
+        if (el.hasAttribute("data-highlighted")) {
+          const hadExpanded = el.hasAttribute("aria-expanded");
+          const prev = el.getAttribute("aria-expanded");
+          el.setAttribute("aria-expanded", prev === "true" ? "false" : "true");
+          if (hadExpanded && prev !== null) {
+            el.setAttribute("aria-expanded", prev);
+          } else {
+            el.removeAttribute("aria-expanded");
+          }
+        } else {
+          el.setAttribute("data-highlighted", "");
+          queueMicrotask(() => {
+            el.removeAttribute("data-highlighted");
+          });
+        }
+      }
+      if (highlights.length) {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            for (const h of highlights) {
+              h.style.removeProperty("transition");
+            }
+          });
+        });
+      }
+    };
+
+    const observer = new MutationObserver(syncHighlights);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme"],
+    });
+    return () => observer.disconnect();
+  }, []);
+
   return (
     <SidebarMenu>
       <SidebarMenuItem>
@@ -60,6 +132,7 @@ export function NavUser({
             </SidebarMenuButton>
           </DropdownMenuTrigger>
           <DropdownMenuContent
+            data-nav-user-menu=""
             className="w-(--radix-dropdown-menu-trigger-width) min-w-56 rounded-lg"
             side={isMobile ? "bottom" : "right"}
             align="end"
