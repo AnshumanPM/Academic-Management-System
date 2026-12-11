@@ -70,7 +70,7 @@ export function DashboardThemeToggle({
           >
             <SunMoon className="size-4" />
             <span>Theme</span>
-            <ChevronDown className="ml-auto size-4" />
+            <ChevronDown className="ml-auto size-4 transition-transform duration-200 ease-[cubic-bezier(0.215,0.61,0.355,1)] [[data-state=open]>&]:rotate-180 motion-reduce:transition-none" />
           </div>
         </DropdownMenuTrigger>
         <DropdownMenuContent
