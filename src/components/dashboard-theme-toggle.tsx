@@ -64,14 +64,14 @@ export function DashboardThemeToggle({
     return (
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <div
-            role="menuitem"
-            className="focus:bg-accent focus:text-accent-foreground [&_svg:not([class*='text-'])]:text-muted-foreground hover:bg-accent hover:text-accent-foreground relative flex w-full cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-sm outline-hidden select-none"
+          <DropdownMenuItem
+            onSelect={(event) => event.preventDefault()}
+            className="cursor-pointer"
           >
             <SunMoon className="size-4" />
             <span>Theme</span>
             <ChevronDown className="ml-auto size-4 transition-transform duration-200 ease-[cubic-bezier(0.215,0.61,0.355,1)] [[data-state=open]>&]:rotate-180 motion-reduce:transition-none" />
-          </div>
+          </DropdownMenuItem>
         </DropdownMenuTrigger>
         <DropdownMenuContent
           side="bottom"
