@@ -12,6 +12,7 @@
     "drizzle:push": "drizzle-kit push --config ./drizzle.config.ts"
   },
   "dependencies": {
+    "@animate-ui/react": "^2.4.6",
     "@floating-ui/react": "^0.27.16",
     "@hookform/resolvers": "^5.2.2",
     "@marsidev/react-turnstile": "1.5.2",
