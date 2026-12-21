@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import axios from "axios";
+import { fetchWithRetry, type ApiResponse } from "@/lib/api-retry";
 import { useLimitStore } from "@/store/useLimitStore";
 import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
@@ -131,20 +131,14 @@ export default function Results() {
     setError(null);
 
     try {
-      const response = await axios.post(
+      const response = await fetchWithRetry<ApiResponse<ResultData>>(
         "/api/origin/sctevt/results",
-        { regd, sem, examCode },
-        {
-          headers: {
-            "Content-Type": "application/json",
-          },
-          withCredentials: true,
-        },
+        { regd: regd.trim(), sem, examCode },
       );
 
-      const data = response.data;
+      const data = response?.data;
 
-      if (data.status === 200) {
+      if (data?.status === 200 && data.data) {
         doOperation();
         setResultData(data.data);
         trackResultCheck({
@@ -162,7 +156,7 @@ export default function Results() {
           examSession: examCode,
           status: "error",
         });
-        setError(data.detail?.[0]?.msg || "Failed to fetch result");
+        setError(data?.detail?.[0]?.msg || "Failed to fetch result");
       }
     } catch {
       trackResultCheck({

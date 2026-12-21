@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
-import axios from "axios";
+import { fetchWithRetry, type ApiResponse } from "@/lib/api-retry";
 import { useLimitStore } from "@/store/useLimitStore";
 import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
@@ -143,18 +143,14 @@ export default function MarksheetPage() {
     setViewerPayload(null);
 
     try {
-      const response = await axios.post(
+      const response = await fetchWithRetry<ApiResponse<ResultData>>(
         "/api/origin/sctevt/results",
-        { regd, sem, examCode: selectedExamCode },
-        {
-          headers: { "Content-Type": "application/json" },
-          withCredentials: true,
-        },
+        { regd: regd.trim(), sem, examCode: selectedExamCode },
       );
 
-      const data = response.data;
+      const data = response?.data;
 
-      if (data.status === 200) {
+      if (data?.status === 200 && data.data) {
         doOperation();
         const examLabel =
           `${examOptions[selectedExamCode] ?? selectedExamCode} ${semLabel[sem] ?? ""}`.trim();
@@ -179,7 +175,7 @@ export default function MarksheetPage() {
           examSession: selectedExamCode,
           status: "error",
         });
-        setError(data.detail?.[0]?.msg || "Failed to fetch result");
+        setError(data?.detail?.[0]?.msg || "Failed to fetch result");
       }
     } catch {
       trackResultCheck({

@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import axios from "axios";
+import { fetchWithRetry, type ApiResponse } from "@/lib/api-retry";
 import { useLimitStore } from "@/store/useLimitStore";
 import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
@@ -237,29 +238,33 @@ export default function Results() {
     setResultData(null);
 
     try {
-      const [studentRes, resultsRes] = await Promise.all([
-        axios.post(
-          "/api/origin/bput/student-details",
-          { rollNo },
-          {
-            headers: { "Content-Type": "application/json" },
-            withCredentials: true,
-          },
-        ),
-        axios.post(
-          "/api/origin/bput/results",
-          { rollNo, semid: semId, session },
-          {
-            headers: { "Content-Type": "application/json" },
-            withCredentials: true,
-          },
-        ),
-      ]);
+      const resultsRes = await fetchWithRetry<ApiResponse<ResultsResponse>>(
+        "/api/origin/bput/results",
+        { rollNo, semid: semId, session },
+      );
 
-      const studentData = studentRes.data;
-      const gradesData = resultsRes.data;
+      const gradesData = resultsRes?.data;
 
-      if (studentData.status === 200 && gradesData.status === 200) {
+      if (gradesData?.status !== 200 || !gradesData.data) {
+        trackResultCheck({
+          board: "bput",
+          checkType: "results",
+          semester: semId,
+          examSession: session,
+          status: "error",
+        });
+        setError(gradesData?.detail?.[0]?.msg || "Failed to fetch result");
+        return;
+      }
+
+      const studentRes = await fetchWithRetry<ApiResponse<StudentInfo>>(
+        "/api/origin/bput/student-details",
+        { rollNo },
+      );
+
+      const studentData = studentRes?.data;
+
+      if (studentData?.status === 200 && studentData.data) {
         doOperation();
         setStudentInfo(studentData.data);
         setResultData(gradesData.data);
@@ -278,11 +283,7 @@ export default function Results() {
           examSession: session,
           status: "error",
         });
-        setError(
-          gradesData.detail?.[0]?.msg ||
-            studentData.detail?.[0]?.msg ||
-            "Failed to fetch result",
-        );
+        setError(studentData?.detail?.[0]?.msg || "Failed to fetch result");
       }
     } catch {
       trackResultCheck({
