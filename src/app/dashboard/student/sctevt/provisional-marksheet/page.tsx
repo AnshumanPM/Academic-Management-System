@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import dynamic from "next/dynamic";
-import axios from "axios";
+import { fetchWithRetry, type ApiResponse } from "@/lib/api-retry";
 import { useLimitStore } from "@/store/useLimitStore";
 import { trackResultCheck } from "@/lib/analytics";
 import { LimitWarning } from "@/components/limit-warning";
@@ -121,29 +121,6 @@ export default function MarksheetPage() {
 
   const [fetchProgress, setFetchProgress] = useState<string>("");
 
-  const fetchWithRetry = async (
-    sem: string,
-    examCode: string,
-    retries = 3,
-  ): Promise<{ data: unknown } | null> => {
-    for (let attempt = 1; attempt <= retries; attempt++) {
-      try {
-        const resp = await axios.post(
-          "/api/origin/sctevt/results",
-          { regd: regd.trim(), sem, examCode },
-          {
-            headers: { "Content-Type": "application/json" },
-            withCredentials: true,
-          },
-        );
-        return resp;
-      } catch {
-        if (attempt === retries) return null;
-      }
-    }
-    return null;
-  };
-
   const fetchResult = async () => {
     if (!canFetch) return;
 
@@ -163,20 +140,19 @@ export default function MarksheetPage() {
 
       for (const sem of SEMESTERS) {
         setFetchProgress(`Fetching ${semLabel[sem]}...`);
-        const resp = await fetchWithRetry(sem, effectiveCodes[sem]);
-        const d = (
-          resp as {
-            data?: {
-              status?: number;
-              data?: {
-                marksData: unknown;
-                examTypeCode: string;
-                result: string;
-                studentInfo: ProvisionalData["studentInfo"];
-              };
-            };
-          } | null
-        )?.data;
+        const resp = await fetchWithRetry<
+          ApiResponse<{
+            marksData: unknown;
+            examTypeCode: string;
+            result: string;
+            studentInfo: ProvisionalData["studentInfo"];
+          }>
+        >("/api/origin/sctevt/results", {
+          regd: regd.trim(),
+          sem,
+          examCode: effectiveCodes[sem],
+        });
+        const d = resp?.data;
         if (d?.status === 200 && d.data) {
           semData[sem] = {
             marksData: d.data
