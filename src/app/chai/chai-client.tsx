@@ -84,6 +84,7 @@ export function ChaiClient() {
                 href="https://chai.anshumanpm.in"
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={handleBack}
               >
                 <Coffee className="size-4" />
                 Proceed to Buy a Chai
