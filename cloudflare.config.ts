@@ -7,7 +7,7 @@ dotenv.config({ path: ".dev.vars" });
 
 const workersCache = await createWorkersCacheConfig();
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   worker: defineWorker({
     ...workersCache,
     name: "results-app",
@@ -53,9 +53,12 @@ export default defineConfig({
       ...workersCache.env,
       HYPERDRIVE: bindings.hyperdrive({
         id: "5e1b40758fc8454cb612db669d95b0b4",
-        dev: {
-          connectionString: process.env.DATABASE_URL,
-        },
+        dev:
+          mode === "production"
+            ? undefined
+            : {
+                connectionString: process.env.DATABASE_URL,
+              },
       }),
       BETTER_AUTH_SECRET: bindings.secret(),
       BETTER_AUTH_URL: bindings.secret(),
@@ -80,4 +83,4 @@ export default defineConfig({
       ...workersCache.exports,
     },
   }),
-});
+}));
