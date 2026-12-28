@@ -44,3 +44,6 @@ next-env.d.ts
 .cloudflare/
 .dev.vars*
 .cf.secrets*
+
+# Sentry Config File
+.env.sentry-build-plugin
