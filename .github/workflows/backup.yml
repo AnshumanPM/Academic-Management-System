@@ -1,0 +1,509 @@
+name: PostgreSQL Weekly Backup
+
+on:
+  schedule:
+    # Every Sunday at 02:23 UTC
+    - cron: '23 2 * * 0'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: postgres-weekly-backup
+  cancel-in-progress: false
+
+jobs:
+  backup:
+    name: Backup public schema to Cloudflare R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PG_VERSION_INPUT: ${{ vars.PG_VERSION }}
+    steps:
+      - name: Validate configuration and required secrets
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -Eeuo pipefail
+
+          PG_VERSION="${PG_VERSION_INPUT:-17}"
+          if [[ ! "${PG_VERSION}" =~ ^[0-9]{1,2}$ ]]; then
+            echo "::error::Invalid PG_VERSION '${PG_VERSION}'. Expected a PostgreSQL major version integer (e.g. 15, 16, 17)."
+            exit 1
+          fi
+          echo "PG_VERSION=${PG_VERSION}" >> "${GITHUB_ENV}"
+
+          missing=0
+          for var_name in DATABASE_URL R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "::error::Required secret '${var_name}' is not set."
+              missing=1
+            fi
+          done
+          if [[ "${missing}" -ne 0 ]]; then
+            exit 1
+          fi
+
+          if [[ ! "${R2_ACCOUNT_ID}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "::error::R2_ACCOUNT_ID contains invalid characters."
+            exit 1
+          fi
+
+          if [[ ! "${R2_BUCKET}" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+            echo "::error::R2_BUCKET is not a valid S3/R2 bucket name."
+            exit 1
+          fi
+
+          if [[ ! "${DATABASE_URL}" =~ ^postgres(ql)?:// ]]; then
+            echo "::error::DATABASE_URL must be a valid postgres:// or postgresql:// connection URI."
+            exit 1
+          fi
+
+          echo "Configuration validated (PostgreSQL client major version: ${PG_VERSION})."
+
+      - name: Install AWS CLI and verify runner dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          for cmd in docker jq sha256sum stat awk curl unzip; do
+            if ! command -v "${cmd}" >/dev/null 2>&1; then
+              echo "::error::Required command '${cmd}' is not available on runner."
+              exit 1
+            fi
+          done
+
+          if ! docker info >/dev/null 2>&1; then
+            echo "::error::Docker daemon is not accessible on runner."
+            exit 1
+          fi
+
+          if ! command -v aws >/dev/null 2>&1; then
+            arch="$(uname -m)"
+            case "${arch}" in
+              x86_64)  aws_arch="x86_64" ;;
+              aarch64) aws_arch="aarch64" ;;
+              *)
+                echo "::error::Unsupported architecture '${arch}' for AWS CLI v2 installation."
+                exit 1
+                ;;
+            esac
+
+            TMP_AWS_DIR="$(mktemp -d)"
+            trap 'rm -rf "${TMP_AWS_DIR}"' EXIT INT TERM
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${aws_arch}.zip" -o "${TMP_AWS_DIR}/awscliv2.zip"
+            unzip -q "${TMP_AWS_DIR}/awscliv2.zip" -d "${TMP_AWS_DIR}"
+            sudo "${TMP_AWS_DIR}/aws/install"
+          fi
+
+          aws --version
+
+      - name: Pull PostgreSQL client image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker pull "postgres:${PG_VERSION}-alpine"
+
+      - name: Create, validate, and upload backup to Cloudflare R2
+        shell: bash
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -Eeuo pipefail
+
+          WORK_DIR="$(mktemp -d)"
+          chmod 700 "${WORK_DIR}"
+          cleanup() {
+            rm -rf "${WORK_DIR}"
+          }
+          trap cleanup EXIT INT TERM
+
+          # Enforce SSL on PostgreSQL connection URI without logging credentials
+          enforce_ssl_uri() {
+            local uri="$1"
+            if [[ "${uri}" == *"?"* ]]; then
+              local query="${uri#*\?}"
+              if [[ "${query}" =~ (^|&)sslmode=([^&]*) ]]; then
+                local mode="${BASH_REMATCH[2]}"
+                case "${mode}" in
+                  require|verify-ca|verify-full)
+                    printf '%s' "${uri}"
+                    return 0
+                    ;;
+                  *)
+                    echo "::error::Insecure sslmode '${mode}' in DATABASE_URL. Use sslmode=require, verify-ca, or verify-full." >&2
+                    return 1
+                    ;;
+                esac
+              elif [[ "${uri}" == *"?" || "${uri}" == *"&" ]]; then
+                printf '%ssslmode=require' "${uri}"
+              else
+                printf '%s&sslmode=require' "${uri}"
+              fi
+            else
+              printf '%s?sslmode=require' "${uri}"
+            fi
+          }
+
+          DATABASE_URL="$(enforce_ssl_uri "${DATABASE_URL}")"
+          export DATABASE_URL
+          export PGSSLMODE="require"
+          export PGCONNECT_TIMEOUT="30"
+
+          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          export AWS_DEFAULT_REGION="auto"
+          export AWS_EC2_METADATA_DISABLED="true"
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          CREATED_AT_UTC="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+          TIMESTAMP_COMPACT="$(date -u +"%Y%m%dT%H%M%SZ")"
+          BACKUP_ID="backup-${TIMESTAMP_COMPACT}-run${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          R2_PREFIX="postgres/weekly"
+          DUMP_KEY="${R2_PREFIX}/${BACKUP_ID}.dump"
+          SHA256_KEY="${R2_PREFIX}/${BACKUP_ID}.sha256"
+          JSON_KEY="${R2_PREFIX}/${BACKUP_ID}.json"
+
+          LOCAL_DUMP_FILE="${WORK_DIR}/${BACKUP_ID}.dump"
+          LOCAL_SHA256_FILE="${WORK_DIR}/${BACKUP_ID}.sha256"
+          LOCAL_JSON_FILE="${WORK_DIR}/${BACKUP_ID}.json"
+
+          # Never overwrite existing backups
+          for key in "${DUMP_KEY}" "${SHA256_KEY}" "${JSON_KEY}"; do
+            if aws s3api head-object \
+              --bucket "${R2_BUCKET}" \
+              --key "${key}" \
+              --endpoint-url "${R2_ENDPOINT}" >/dev/null 2>&1; then
+              echo "::error::Object '${key}' already exists in R2 bucket. Refusing to overwrite."
+              exit 1
+            fi
+          done
+
+          PG_CLIENT_VERSION="$(docker run --rm "postgres:${PG_VERSION}-alpine" pg_dump --version)"
+          echo "Using PostgreSQL client: ${PG_CLIENT_VERSION}"
+
+          # Capture actual source PostgreSQL server version, extension dependencies, and cross-schema dependencies
+          SOURCE_META_JSON="$(docker run --rm \
+            --network host \
+            -e DATABASE_URL \
+            -e PGSSLMODE \
+            -e PGCONNECT_TIMEOUT \
+            "postgres:${PG_VERSION}-alpine" \
+            sh -eu -c '
+              psql "$DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "
+                WITH public_ns AS (
+                  SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = '\''public'\''
+                ),
+                public_objs AS (
+                  SELECT '\''pg_class'\''::regclass AS classid, c.oid AS objid
+                  FROM pg_catalog.pg_class c, public_ns
+                  WHERE c.relnamespace = public_ns.oid
+                  UNION ALL
+                  SELECT '\''pg_proc'\''::regclass, p.oid
+                  FROM pg_catalog.pg_proc p, public_ns
+                  WHERE p.pronamespace = public_ns.oid
+                  UNION ALL
+                  SELECT '\''pg_type'\''::regclass, t.oid
+                  FROM pg_catalog.pg_type t, public_ns
+                  WHERE t.typnamespace = public_ns.oid
+                  UNION ALL
+                  SELECT '\''pg_constraint'\''::regclass, cn.oid
+                  FROM pg_catalog.pg_constraint cn, public_ns
+                  WHERE cn.connamespace = public_ns.oid
+                  UNION ALL
+                  SELECT '\''pg_attrdef'\''::regclass, ad.oid
+                  FROM pg_catalog.pg_attrdef ad
+                  JOIN pg_catalog.pg_class c ON c.oid = ad.adrelid, public_ns
+                  WHERE c.relnamespace = public_ns.oid
+                  UNION ALL
+                  SELECT '\''pg_rewrite'\''::regclass, rw.oid
+                  FROM pg_catalog.pg_rewrite rw
+                  JOIN pg_catalog.pg_class c ON c.oid = rw.ev_class, public_ns
+                  WHERE c.relnamespace = public_ns.oid
+                  UNION ALL
+                  SELECT '\''pg_trigger'\''::regclass, tg.oid
+                  FROM pg_catalog.pg_trigger tg
+                  JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid, public_ns
+                  WHERE c.relnamespace = public_ns.oid
+                ),
+                user_public_objs AS (
+                  SELECT po.classid, po.objid
+                  FROM public_objs po
+                  WHERE NOT EXISTS (
+                    SELECT 1 FROM pg_catalog.pg_depend pe
+                    WHERE pe.classid = po.classid
+                      AND pe.objid = po.objid
+                      AND pe.deptype = '\''e'\''
+                  )
+                ),
+                ext_deps AS (
+                  SELECT DISTINCT e.oid AS extoid
+                  FROM user_public_objs po
+                  JOIN pg_catalog.pg_depend d ON d.classid = po.classid AND d.objid = po.objid
+                  JOIN pg_catalog.pg_extension e ON d.refclassid = '\''pg_extension'\''::regclass AND d.refobjid = e.oid
+                  UNION
+                  SELECT DISTINCT e.oid AS extoid
+                  FROM user_public_objs po
+                  JOIN pg_catalog.pg_depend d ON d.classid = po.classid AND d.objid = po.objid
+                  JOIN pg_catalog.pg_depend d_ext ON d_ext.classid = d.refclassid AND d_ext.objid = d.refobjid AND d_ext.deptype = '\''e'\''
+                  JOIN pg_catalog.pg_extension e ON d_ext.refclassid = '\''pg_extension'\''::regclass AND d_ext.refobjid = e.oid
+                  UNION
+                  SELECT DISTINCT e.oid AS extoid
+                  FROM pg_catalog.pg_attribute a
+                  JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+                  JOIN public_ns ON c.relnamespace = public_ns.oid
+                  JOIN pg_catalog.pg_depend d_ext ON d_ext.classid = '\''pg_type'\''::regclass AND d_ext.objid = a.atttypid AND d_ext.deptype = '\''e'\''
+                  JOIN pg_catalog.pg_extension e ON d_ext.refclassid = '\''pg_extension'\''::regclass AND d_ext.refobjid = e.oid
+                  WHERE a.attnum > 0 AND NOT a.attisdropped
+                ),
+                ext_non_public AS (
+                  SELECT DISTINCT
+                    n.nspname AS referenced_schema,
+                    CASE d.refclassid
+                      WHEN '\''pg_class'\''::regclass THEN (SELECT c2.relname FROM pg_catalog.pg_class c2 WHERE c2.oid = d.refobjid)
+                      WHEN '\''pg_proc'\''::regclass THEN (SELECT p2.proname FROM pg_catalog.pg_proc p2 WHERE p2.oid = d.refobjid)
+                      WHEN '\''pg_type'\''::regclass THEN (SELECT t2.typname FROM pg_catalog.pg_type t2 WHERE t2.oid = d.refobjid)
+                      ELSE d.refobjid::text
+                    END AS referenced_object,
+                    d.refclassid::regclass::text AS referenced_kind
+                  FROM user_public_objs po
+                  JOIN pg_catalog.pg_depend d ON d.classid = po.classid AND d.objid = po.objid
+                  LEFT JOIN pg_catalog.pg_class rc ON d.refclassid = '\''pg_class'\''::regclass AND rc.oid = d.refobjid
+                  LEFT JOIN pg_catalog.pg_proc rp ON d.refclassid = '\''pg_proc'\''::regclass AND rp.oid = d.refobjid
+                  LEFT JOIN pg_catalog.pg_type rt ON d.refclassid = '\''pg_type'\''::regclass AND rt.oid = d.refobjid
+                  JOIN pg_catalog.pg_namespace n ON n.oid = COALESCE(rc.relnamespace, rp.pronamespace, rt.typnamespace)
+                  WHERE n.nspname NOT IN ('\''public'\'', '\''pg_catalog'\'', '\''information_schema'\'', '\''pg_toast'\'')
+                    AND NOT EXISTS (
+                      SELECT 1 FROM pg_catalog.pg_depend d_ext
+                      WHERE d_ext.classid = d.refclassid
+                        AND d_ext.objid = d.refobjid
+                        AND d_ext.deptype = '\''e'\''
+                    )
+                )
+                SELECT json_build_object(
+                  '\''server_version'\'', current_setting('\''server_version'\''),
+                  '\''server_version_num'\'', current_setting('\''server_version_num'\'')::int,
+                  '\''server_major_version'\'', current_setting('\''server_version_num'\'')::int / 10000,
+                  '\''required_extensions'\'', COALESCE((
+                    SELECT json_agg(
+                      json_build_object(
+                        '\''name'\'', e.extname,
+                        '\''version'\'', e.extversion,
+                        '\''schema'\'', n.nspname
+                      ) ORDER BY e.extname
+                    )
+                    FROM ext_deps ed
+                    JOIN pg_catalog.pg_extension e ON e.oid = ed.extoid
+                    JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+                    WHERE e.extname <> '\''plpgsql'\''
+                  ), '\''[]'\''::json),
+                  '\''source_extensions'\'', COALESCE((
+                    SELECT json_agg(
+                      json_build_object(
+                        '\''name'\'', e.extname,
+                        '\''version'\'', e.extversion,
+                        '\''schema'\'', n.nspname
+                      ) ORDER BY e.extname
+                    )
+                    FROM pg_catalog.pg_extension e
+                    JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+                    WHERE e.extname <> '\''plpgsql'\''
+                  ), '\''[]'\''::json),
+                  '\''external_dependencies'\'', COALESCE((
+                    SELECT json_agg(
+                      json_build_object(
+                        '\''schema'\'', referenced_schema,
+                        '\''object'\'', referenced_object,
+                        '\''kind'\'', referenced_kind
+                      ) ORDER BY referenced_schema, referenced_object
+                    )
+                    FROM ext_non_public
+                  ), '\''[]'\''::json)
+                );
+              "
+            ')"
+
+          echo "${SOURCE_META_JSON}" | jq empty
+          PG_SERVER_VERSION="$(echo "${SOURCE_META_JSON}" | jq -r '.server_version')"
+          PG_SERVER_VERSION_NUM="$(echo "${SOURCE_META_JSON}" | jq -r '.server_version_num')"
+          PG_SERVER_MAJOR="$(echo "${SOURCE_META_JSON}" | jq -r '.server_major_version')"
+          REQUIRED_EXTENSIONS_JSON="$(echo "${SOURCE_META_JSON}" | jq -c '.required_extensions')"
+          SOURCE_EXTENSIONS_JSON="$(echo "${SOURCE_META_JSON}" | jq -c '.source_extensions')"
+          EXTERNAL_DEPS_JSON="$(echo "${SOURCE_META_JSON}" | jq -c '.external_dependencies')"
+
+          echo "Source PostgreSQL server version: ${PG_SERVER_VERSION} (num=${PG_SERVER_VERSION_NUM}, major=${PG_SERVER_MAJOR})"
+          echo "Required extensions for public schema: ${REQUIRED_EXTENSIONS_JSON}"
+
+          EXTERNAL_DEP_COUNT="$(echo "${EXTERNAL_DEPS_JSON}" | jq 'length')"
+          if [[ "${EXTERNAL_DEP_COUNT}" -gt 0 ]]; then
+            echo "::warning::Detected ${EXTERNAL_DEP_COUNT} non-extension dependency reference(s) from public schema to external schemas: ${EXTERNAL_DEPS_JSON}"
+          fi
+
+          echo "Starting backup ID: ${BACKUP_ID}"
+
+          # Execute native pg_dump inside PostgreSQL client container (secrets passed via env only)
+          docker run --rm \
+            --network host \
+            -u "$(id -u):$(id -g)" \
+            -v "${WORK_DIR}:/backup" \
+            -e DATABASE_URL \
+            -e PGSSLMODE \
+            -e PGCONNECT_TIMEOUT \
+            -e DUMP_FILE="/backup/${BACKUP_ID}.dump" \
+            "postgres:${PG_VERSION}-alpine" \
+            sh -eu -c '
+              pg_dump \
+                --dbname="$DATABASE_URL" \
+                --schema=public \
+                --format=custom \
+                --compress=9 \
+                --no-owner \
+                --no-acl \
+                --verbose \
+                --file="$DUMP_FILE"
+            '
+
+          # 1. Confirm dump file exists and is non-empty
+          if [[ ! -s "${LOCAL_DUMP_FILE}" ]]; then
+            echo "::error::Backup archive is missing or empty."
+            exit 1
+          fi
+
+          # 2. Validate archive structure using pg_restore --list
+          TOC_LIST_FILE="${WORK_DIR}/toc.list"
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -v "${WORK_DIR}:/backup:ro" \
+            -e DUMP_FILE="/backup/${BACKUP_ID}.dump" \
+            "postgres:${PG_VERSION}-alpine" \
+            sh -eu -c 'pg_restore --list "$DUMP_FILE"' > "${TOC_LIST_FILE}"
+
+          if [[ ! -s "${TOC_LIST_FILE}" ]]; then
+            echo "::error::pg_restore --list produced empty output; archive is invalid."
+            exit 1
+          fi
+          TOC_ENTRY_COUNT="$(grep -vc '^;' "${TOC_LIST_FILE}" || true)"
+
+          # 3. Calculate SHA-256 checksum
+          (cd "${WORK_DIR}" && sha256sum "${BACKUP_ID}.dump" > "${BACKUP_ID}.sha256")
+          SHA256_SUM="$(awk '{print $1}' "${LOCAL_SHA256_FILE}")"
+          if [[ ! "${SHA256_SUM}" =~ ^[a-f0-9]{64}$ ]]; then
+            echo "::error::Calculated SHA-256 checksum is invalid."
+            exit 1
+          fi
+
+          FILE_SIZE="$(stat -c%s "${LOCAL_DUMP_FILE}")"
+
+          # 4. Generate JSON manifest
+          jq -n \
+            --arg backup_id "${BACKUP_ID}" \
+            --arg created_at_utc "${CREATED_AT_UTC}" \
+            --arg schema "public" \
+            --arg archive_format "custom" \
+            --argjson compression 9 \
+            --arg pg_client_version "${PG_CLIENT_VERSION}" \
+            --argjson pg_client_major_version "${PG_VERSION}" \
+            --arg pg_server_version "${PG_SERVER_VERSION}" \
+            --argjson pg_server_version_num "${PG_SERVER_VERSION_NUM}" \
+            --argjson pg_server_major_version "${PG_SERVER_MAJOR}" \
+            --argjson required_extensions "${REQUIRED_EXTENSIONS_JSON}" \
+            --argjson source_extensions "${SOURCE_EXTENSIONS_JSON}" \
+            --argjson external_dependencies "${EXTERNAL_DEPS_JSON}" \
+            --argjson file_size_bytes "${FILE_SIZE}" \
+            --arg sha256 "${SHA256_SUM}" \
+            --arg github_run_id "${GITHUB_RUN_ID}" \
+            --arg github_run_attempt "${GITHUB_RUN_ATTEMPT}" \
+            --arg github_event "${GITHUB_EVENT_NAME}" \
+            --arg r2_dump_key "${DUMP_KEY}" \
+            '{
+              backup_id: $backup_id,
+              created_at_utc: $created_at_utc,
+              schema: $schema,
+              archive_format: $archive_format,
+              compression: $compression,
+              pg_client_version: $pg_client_version,
+              pg_client_major_version: $pg_client_major_version,
+              pg_server_version: $pg_server_version,
+              pg_server_version_num: $pg_server_version_num,
+              pg_server_major_version: $pg_server_major_version,
+              required_extensions: $required_extensions,
+              source_extensions: $source_extensions,
+              external_dependencies: $external_dependencies,
+              file_size_bytes: $file_size_bytes,
+              sha256: $sha256,
+              github_run_id: $github_run_id,
+              github_run_attempt: $github_run_attempt,
+              github_event: $github_event,
+              r2_dump_key: $r2_dump_key
+            }' > "${LOCAL_JSON_FILE}"
+
+          jq empty "${LOCAL_JSON_FILE}"
+
+          # 5. Upload dump, sha256, and json manifest to Cloudflare R2
+          aws s3 cp "${LOCAL_DUMP_FILE}" "s3://${R2_BUCKET}/${DUMP_KEY}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --only-show-errors
+          aws s3 cp "${LOCAL_SHA256_FILE}" "s3://${R2_BUCKET}/${SHA256_KEY}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "text/plain; charset=utf-8" \
+            --only-show-errors
+          aws s3 cp "${LOCAL_JSON_FILE}" "s3://${R2_BUCKET}/${JSON_KEY}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --content-type "application/json; charset=utf-8" \
+            --only-show-errors
+
+          # 6. Verify uploaded object sizes via R2 S3 API
+          verify_remote_size() {
+            local local_file="$1"
+            local remote_key="$2"
+            local expected_size
+            local remote_size
+
+            expected_size="$(stat -c%s "${local_file}")"
+            remote_size="$(aws s3api head-object \
+              --bucket "${R2_BUCKET}" \
+              --key "${remote_key}" \
+              --endpoint-url "${R2_ENDPOINT}" \
+              --query 'ContentLength' \
+              --output text)"
+
+            if [[ -z "${remote_size}" || "${remote_size}" != "${expected_size}" ]]; then
+              echo "::error::Upload verification failed for '${remote_key}'. Expected ${expected_size} bytes, got '${remote_size}'."
+              return 1
+            fi
+          }
+
+          verify_remote_size "${LOCAL_DUMP_FILE}" "${DUMP_KEY}"
+          verify_remote_size "${LOCAL_SHA256_FILE}" "${SHA256_KEY}"
+          verify_remote_size "${LOCAL_JSON_FILE}" "${JSON_KEY}"
+
+          echo "Backup completed and verified: ${BACKUP_ID} (${FILE_SIZE} bytes, ${TOC_ENTRY_COUNT} TOC entries)."
+
+          {
+            echo "### PostgreSQL Backup Completed"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Backup ID | \`${BACKUP_ID}\` |"
+            echo "| Created (UTC) | \`${CREATED_AT_UTC}\` |"
+            echo "| Schema | \`public\` |"
+            echo "| Format | \`custom (compress=9)\` |"
+            echo "| Client Version | \`${PG_CLIENT_VERSION}\` |"
+            echo "| Source Server Version | \`${PG_SERVER_VERSION}\` (\`${PG_SERVER_VERSION_NUM}\`) |"
+            echo "| Required Extensions | \`${REQUIRED_EXTENSIONS_JSON}\` |"
+            echo "| External Dependencies | \`${EXTERNAL_DEP_COUNT}\` |"
+            echo "| Archive Size (bytes) | \`${FILE_SIZE}\` |"
+            echo "| TOC Entries | \`${TOC_ENTRY_COUNT}\` |"
+            echo "| SHA-256 | \`${SHA256_SUM}\` |"
+            echo "| R2 Key | \`${DUMP_KEY}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
