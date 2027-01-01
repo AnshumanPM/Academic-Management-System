@@ -1,0 +1,550 @@
+name: PostgreSQL Manual Restore
+
+on:
+  workflow_dispatch:
+    inputs:
+      backup_id:
+        description: 'Backup ID to restore from R2 (e.g. backup-20270103T022300Z-run12345678-1)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: postgres-restore
+  cancel-in-progress: false
+
+jobs:
+  restore:
+    name: Restore public schema from Cloudflare R2
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: production-backup
+    env:
+      PG_VERSION_INPUT: ${{ vars.PG_VERSION }}
+      INPUT_BACKUP_ID: ${{ inputs.backup_id }}
+    steps:
+      - name: Validate inputs, configuration, and required secrets
+        shell: bash
+        env:
+          RESTORE_DATABASE_URL: ${{ secrets.RESTORE_DATABASE_URL }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -Eeuo pipefail
+
+          # Validate backup_id format strictly to prevent path traversal or shell injection
+          if [[ -z "${INPUT_BACKUP_ID:-}" ]]; then
+            echo "::error::backup_id input is required."
+            exit 1
+          fi
+          if [[ ! "${INPUT_BACKUP_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$ ]]; then
+            echo "::error::Invalid backup_id '${INPUT_BACKUP_ID}'. Only alphanumeric characters, hyphens, and underscores are allowed."
+            exit 1
+          fi
+
+          PG_VERSION="${PG_VERSION_INPUT:-17}"
+          if [[ ! "${PG_VERSION}" =~ ^[0-9]{1,2}$ ]]; then
+            echo "::error::Invalid PG_VERSION '${PG_VERSION}'. Expected a PostgreSQL major version integer (e.g. 15, 16, 17)."
+            exit 1
+          fi
+          echo "PG_VERSION=${PG_VERSION}" >> "${GITHUB_ENV}"
+
+          missing=0
+          for var_name in RESTORE_DATABASE_URL R2_ACCOUNT_ID R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "::error::Required secret '${var_name}' is not set."
+              missing=1
+            fi
+          done
+          if [[ "${missing}" -ne 0 ]]; then
+            exit 1
+          fi
+
+          if [[ ! "${R2_ACCOUNT_ID}" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "::error::R2_ACCOUNT_ID contains invalid characters."
+            exit 1
+          fi
+
+          if [[ ! "${R2_BUCKET}" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+            echo "::error::R2_BUCKET is not a valid S3/R2 bucket name."
+            exit 1
+          fi
+
+          if [[ ! "${RESTORE_DATABASE_URL}" =~ ^postgres(ql)?:// ]]; then
+            echo "::error::RESTORE_DATABASE_URL must be a valid postgres:// or postgresql:// connection URI."
+            exit 1
+          fi
+
+          echo "Inputs and configuration validated for backup_id '${INPUT_BACKUP_ID}'."
+
+      - name: Install AWS CLI and verify runner dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          for cmd in docker jq sha256sum stat awk curl unzip; do
+            if ! command -v "${cmd}" >/dev/null 2>&1; then
+              echo "::error::Required command '${cmd}' is not available on runner."
+              exit 1
+            fi
+          done
+
+          if ! docker info >/dev/null 2>&1; then
+            echo "::error::Docker daemon is not accessible on runner."
+            exit 1
+          fi
+
+          if ! command -v aws >/dev/null 2>&1; then
+            arch="$(uname -m)"
+            case "${arch}" in
+              x86_64)  aws_arch="x86_64" ;;
+              aarch64) aws_arch="aarch64" ;;
+              *)
+                echo "::error::Unsupported architecture '${arch}' for AWS CLI v2 installation."
+                exit 1
+                ;;
+            esac
+
+            TMP_AWS_DIR="$(mktemp -d)"
+            trap 'rm -rf "${TMP_AWS_DIR}"' EXIT INT TERM
+            curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-${aws_arch}.zip" -o "${TMP_AWS_DIR}/awscliv2.zip"
+            unzip -q "${TMP_AWS_DIR}/awscliv2.zip" -d "${TMP_AWS_DIR}"
+            sudo "${TMP_AWS_DIR}/aws/install"
+          fi
+
+          aws --version
+
+      - name: Pull PostgreSQL client image
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          docker pull "postgres:${PG_VERSION}-alpine"
+
+      - name: Download, verify, and restore public schema
+        shell: bash
+        env:
+          RESTORE_DATABASE_URL: ${{ secrets.RESTORE_DATABASE_URL }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -Eeuo pipefail
+
+          BACKUP_ID="${INPUT_BACKUP_ID}"
+          if [[ ! "${BACKUP_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$ ]]; then
+            echo "::error::Invalid backup_id."
+            exit 1
+          fi
+
+          WORK_DIR="$(mktemp -d)"
+          chmod 700 "${WORK_DIR}"
+          cleanup() {
+            rm -rf "${WORK_DIR}"
+          }
+          trap cleanup EXIT INT TERM
+
+          # Enforce SSL on destination PostgreSQL connection URI without logging credentials
+          enforce_ssl_uri() {
+            local uri="$1"
+            if [[ "${uri}" == *"?"* ]]; then
+              local query="${uri#*\?}"
+              if [[ "${query}" =~ (^|&)sslmode=([^&]*) ]]; then
+                local mode="${BASH_REMATCH[2]}"
+                case "${mode}" in
+                  require|verify-ca|verify-full)
+                    printf '%s' "${uri}"
+                    return 0
+                    ;;
+                  *)
+                    echo "::error::Insecure sslmode '${mode}' in RESTORE_DATABASE_URL. Use sslmode=require, verify-ca, or verify-full." >&2
+                    return 1
+                    ;;
+                esac
+              elif [[ "${uri}" == *"?" || "${uri}" == *"&" ]]; then
+                printf '%ssslmode=require' "${uri}"
+              else
+                printf '%s&sslmode=require' "${uri}"
+              fi
+            else
+              printf '%s?sslmode=require' "${uri}"
+            fi
+          }
+
+          RESTORE_DATABASE_URL="$(enforce_ssl_uri "${RESTORE_DATABASE_URL}")"
+          export RESTORE_DATABASE_URL
+          export PGSSLMODE="require"
+          export PGCONNECT_TIMEOUT="30"
+
+          export AWS_ACCESS_KEY_ID="${R2_ACCESS_KEY_ID}"
+          export AWS_SECRET_ACCESS_KEY="${R2_SECRET_ACCESS_KEY}"
+          export AWS_DEFAULT_REGION="auto"
+          export AWS_EC2_METADATA_DISABLED="true"
+
+          R2_ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          R2_PREFIX="postgres/weekly"
+          DUMP_KEY="${R2_PREFIX}/${BACKUP_ID}.dump"
+          SHA256_KEY="${R2_PREFIX}/${BACKUP_ID}.sha256"
+          JSON_KEY="${R2_PREFIX}/${BACKUP_ID}.json"
+
+          LOCAL_DUMP_FILE="${WORK_DIR}/${BACKUP_ID}.dump"
+          LOCAL_SHA256_FILE="${WORK_DIR}/${BACKUP_ID}.sha256"
+          LOCAL_JSON_FILE="${WORK_DIR}/${BACKUP_ID}.json"
+
+          # 1. Confirm all three backup artifacts exist in R2
+          for key in "${DUMP_KEY}" "${SHA256_KEY}" "${JSON_KEY}"; do
+            if ! aws s3api head-object \
+              --bucket "${R2_BUCKET}" \
+              --key "${key}" \
+              --endpoint-url "${R2_ENDPOINT}" >/dev/null 2>&1; then
+              echo "::error::Required backup object '${key}' was not found in R2."
+              exit 1
+            fi
+          done
+
+          # 2. Download .dump, .sha256, and .json files from R2
+          aws s3 cp "s3://${R2_BUCKET}/${DUMP_KEY}" "${LOCAL_DUMP_FILE}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --only-show-errors
+          aws s3 cp "s3://${R2_BUCKET}/${SHA256_KEY}" "${LOCAL_SHA256_FILE}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --only-show-errors
+          aws s3 cp "s3://${R2_BUCKET}/${JSON_KEY}" "${LOCAL_JSON_FILE}" \
+            --endpoint-url "${R2_ENDPOINT}" \
+            --only-show-errors
+
+          for f in "${LOCAL_DUMP_FILE}" "${LOCAL_SHA256_FILE}" "${LOCAL_JSON_FILE}"; do
+            if [[ ! -s "${f}" ]]; then
+              echo "::error::Downloaded artifact '$(basename "${f}")' is missing or empty."
+              exit 1
+            fi
+          done
+
+          # 3. Verify SHA-256 checksum and manifest integrity
+          SHA_FILENAME="$(awk '{print $2}' "${LOCAL_SHA256_FILE}")"
+          if [[ "${SHA_FILENAME}" != "${BACKUP_ID}.dump" ]]; then
+            echo "::error::Checksum file target '${SHA_FILENAME}' does not match '${BACKUP_ID}.dump'."
+            exit 1
+          fi
+
+          (cd "${WORK_DIR}" && sha256sum -c "${BACKUP_ID}.sha256")
+
+          jq empty "${LOCAL_JSON_FILE}"
+          MANIFEST_BACKUP_ID="$(jq -r '.backup_id // empty' "${LOCAL_JSON_FILE}")"
+          MANIFEST_SCHEMA="$(jq -r '.schema // empty' "${LOCAL_JSON_FILE}")"
+          MANIFEST_SHA256="$(jq -r '.sha256 // empty' "${LOCAL_JSON_FILE}")"
+          MANIFEST_SIZE="$(jq -r '.file_size_bytes // empty' "${LOCAL_JSON_FILE}")"
+          MANIFEST_PG_SERVER_MAJOR="$(jq -r '.pg_server_major_version // .pg_major_version // empty' "${LOCAL_JSON_FILE}")"
+          MANIFEST_PG_SERVER_VERSION="$(jq -r '.pg_server_version // "unknown"' "${LOCAL_JSON_FILE}")"
+          REQUIRED_EXTENSIONS_JSON="$(jq -c '.required_extensions // []' "${LOCAL_JSON_FILE}")"
+          SOURCE_EXTENSIONS_JSON="$(jq -c '.source_extensions // []' "${LOCAL_JSON_FILE}")"
+          EXTERNAL_DEPS_JSON="$(jq -c '.external_dependencies // []' "${LOCAL_JSON_FILE}")"
+
+          ACTUAL_SHA256="$(sha256sum "${LOCAL_DUMP_FILE}" | awk '{print $1}')"
+          ACTUAL_SIZE="$(stat -c%s "${LOCAL_DUMP_FILE}")"
+
+          if [[ "${MANIFEST_BACKUP_ID}" != "${BACKUP_ID}" ]]; then
+            echo "::error::Manifest backup_id '${MANIFEST_BACKUP_ID}' does not match '${BACKUP_ID}'."
+            exit 1
+          fi
+          if [[ "${MANIFEST_SCHEMA}" != "public" ]]; then
+            echo "::error::Manifest schema '${MANIFEST_SCHEMA}' is not 'public'."
+            exit 1
+          fi
+          if [[ "${MANIFEST_SHA256}" != "${ACTUAL_SHA256}" ]]; then
+            echo "::error::Manifest SHA-256 does not match downloaded archive checksum."
+            exit 1
+          fi
+          if [[ "${MANIFEST_SIZE}" != "${ACTUAL_SIZE}" ]]; then
+            echo "::error::Manifest file size (${MANIFEST_SIZE}) does not match downloaded archive size (${ACTUAL_SIZE})."
+            exit 1
+          fi
+
+          EXTERNAL_DEP_COUNT="$(echo "${EXTERNAL_DEPS_JSON}" | jq 'length')"
+          if [[ "${EXTERNAL_DEP_COUNT}" -gt 0 ]]; then
+            echo "::warning::Backup manifest reports ${EXTERNAL_DEP_COUNT} cross-schema dependency reference(s) outside public: ${EXTERNAL_DEPS_JSON}"
+          fi
+
+          # 4. Validate archive using pg_restore --list and filter existing public schema TOC entries
+          TOC_LIST_FILE="${WORK_DIR}/toc.list"
+          RESTORE_TOC_FILE="${WORK_DIR}/restore.toc.list"
+          docker run --rm \
+            -u "$(id -u):$(id -g)" \
+            -v "${WORK_DIR}:/backup:ro" \
+            -e DUMP_FILE="/backup/${BACKUP_ID}.dump" \
+            "postgres:${PG_VERSION}-alpine" \
+            sh -eu -c 'pg_restore --list "$DUMP_FILE"' > "${TOC_LIST_FILE}"
+
+          if [[ ! -s "${TOC_LIST_FILE}" ]]; then
+            echo "::error::pg_restore --list produced empty output; archive is invalid."
+            exit 1
+          fi
+
+          # Exclude any SCHEMA - public or COMMENT - SCHEMA public TOC entry so pg_restore
+          # does not fail with "schema \"public\" already exists" or attempt to drop/recreate Supabase defaults.
+          SKIPPED_PUBLIC_TOC_COUNT=0
+          : > "${RESTORE_TOC_FILE}"
+          while IFS= read -r toc_line || [[ -n "${toc_line}" ]]; do
+            if [[ "${toc_line}" =~ ^[0-9]+\;[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+(SCHEMA\ -\ public|COMMENT\ -\ SCHEMA\ public)([[:space:]]|$) ]]; then
+              printf ';SKIPPED_EXISTING_PUBLIC_SCHEMA; %s\n' "${toc_line}" >> "${RESTORE_TOC_FILE}"
+              SKIPPED_PUBLIC_TOC_COUNT=$((SKIPPED_PUBLIC_TOC_COUNT + 1))
+            else
+              printf '%s\n' "${toc_line}" >> "${RESTORE_TOC_FILE}"
+            fi
+          done < "${TOC_LIST_FILE}"
+
+          echo "Prepared restore TOC list (excluded ${SKIPPED_PUBLIC_TOC_COUNT} existing public schema metadata entry/entries)."
+
+          # 5. Comprehensive pre-flight check on destination database (SSL, version, empty public schema, extensions)
+          DEST_META_JSON="$(docker run --rm \
+            --network host \
+            -e RESTORE_DATABASE_URL \
+            -e PGSSLMODE \
+            -e PGCONNECT_TIMEOUT \
+            "postgres:${PG_VERSION}-alpine" \
+            sh -eu -c '
+              psql "$RESTORE_DATABASE_URL" -At -v ON_ERROR_STOP=1 -c "
+                WITH public_ns AS (
+                  SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = '\''public'\''
+                ),
+                counts AS (
+                  SELECT
+                    (SELECT count(*) FROM pg_catalog.pg_class c, public_ns
+                      WHERE c.relnamespace = public_ns.oid
+                        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_class'\''::regclass AND d.objid = c.oid AND d.deptype = '\''e'\'')
+                    ) AS relations,
+                    (SELECT count(*) FROM pg_catalog.pg_proc p, public_ns
+                      WHERE p.pronamespace = public_ns.oid
+                        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_proc'\''::regclass AND d.objid = p.oid AND d.deptype = '\''e'\'')
+                    ) AS routines,
+                    (SELECT count(*) FROM pg_catalog.pg_type t, public_ns
+                      WHERE t.typnamespace = public_ns.oid
+                        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_type'\''::regclass AND d.objid = t.oid AND d.deptype = '\''e'\'')
+                    ) AS types_and_domains,
+                    (SELECT count(*) FROM pg_catalog.pg_constraint cn, public_ns
+                      WHERE cn.connamespace = public_ns.oid
+                        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_constraint'\''::regclass AND d.objid = cn.oid AND d.deptype = '\''e'\'')
+                    ) AS constraints,
+                    (
+                      (SELECT count(*) FROM pg_catalog.pg_operator o, public_ns
+                        WHERE o.oprnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_operator'\''::regclass AND d.objid = o.oid AND d.deptype = '\''e'\''))
+                      + (SELECT count(*) FROM pg_catalog.pg_opclass oc, public_ns
+                        WHERE oc.opcnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_opclass'\''::regclass AND d.objid = oc.oid AND d.deptype = '\''e'\''))
+                      + (SELECT count(*) FROM pg_catalog.pg_opfamily ofm, public_ns
+                        WHERE ofm.opfnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_opfamily'\''::regclass AND d.objid = ofm.oid AND d.deptype = '\''e'\''))
+                    ) AS operators_and_families,
+                    (
+                      (SELECT count(*) FROM pg_catalog.pg_collation col, public_ns
+                        WHERE col.collnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_collation'\''::regclass AND d.objid = col.oid AND d.deptype = '\''e'\''))
+                      + (SELECT count(*) FROM pg_catalog.pg_conversion cnv, public_ns
+                        WHERE cnv.connamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_conversion'\''::regclass AND d.objid = cnv.oid AND d.deptype = '\''e'\''))
+                    ) AS collations_and_conversions,
+                    (
+                      (SELECT count(*) FROM pg_catalog.pg_ts_config cfg, public_ns
+                        WHERE cfg.cfgnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_ts_config'\''::regclass AND d.objid = cfg.oid AND d.deptype = '\''e'\''))
+                      + (SELECT count(*) FROM pg_catalog.pg_ts_dict dct, public_ns
+                        WHERE dct.dictnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_ts_dict'\''::regclass AND d.objid = dct.oid AND d.deptype = '\''e'\''))
+                      + (SELECT count(*) FROM pg_catalog.pg_ts_parser prs, public_ns
+                        WHERE prs.prsnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_ts_parser'\''::regclass AND d.objid = prs.oid AND d.deptype = '\''e'\''))
+                      + (SELECT count(*) FROM pg_catalog.pg_ts_template tmpl, public_ns
+                        WHERE tmpl.tmplnamespace = public_ns.oid
+                          AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_ts_template'\''::regclass AND d.objid = tmpl.oid AND d.deptype = '\''e'\''))
+                    ) AS text_search,
+                    (SELECT count(*) FROM pg_catalog.pg_statistic_ext stx, public_ns
+                      WHERE stx.stxnamespace = public_ns.oid
+                        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_statistic_ext'\''::regclass AND d.objid = stx.oid AND d.deptype = '\''e'\'')
+                    ) AS statistics,
+                    (SELECT count(*) FROM pg_catalog.pg_trigger tg
+                      JOIN pg_catalog.pg_class c ON c.oid = tg.tgrelid, public_ns
+                      WHERE c.relnamespace = public_ns.oid
+                        AND NOT tg.tgisinternal
+                        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = '\''pg_trigger'\''::regclass AND d.objid = tg.oid AND d.deptype = '\''e'\'')
+                    ) AS triggers,
+                    (SELECT count(*) FROM pg_catalog.pg_policy pol
+                      JOIN pg_catalog.pg_class c ON c.oid = pol.polrelid, public_ns
+                      WHERE c.relnamespace = public_ns.oid
+                    ) AS policies
+                )
+                SELECT json_build_object(
+                  '\''public_schema_exists'\'', EXISTS(SELECT 1 FROM public_ns),
+                  '\''server_version'\'', current_setting('\''server_version'\''),
+                  '\''server_version_num'\'', current_setting('\''server_version_num'\'')::int,
+                  '\''server_major_version'\'', current_setting('\''server_version_num'\'')::int / 10000,
+                  '\''public_objects'\'', (SELECT row_to_json(counts) FROM counts),
+                  '\''total_public_objects'\'', (
+                    SELECT relations + routines + types_and_domains + constraints
+                         + operators_and_families + collations_and_conversions
+                         + text_search + statistics + triggers + policies
+                    FROM counts
+                  ),
+                  '\''installed_extensions'\'', COALESCE((
+                    SELECT json_agg(
+                      json_build_object(
+                        '\''name'\'', e.extname,
+                        '\''version'\'', e.extversion,
+                        '\''schema'\'', n.nspname
+                      ) ORDER BY e.extname
+                    )
+                    FROM pg_catalog.pg_extension e
+                    JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+                  ), '\''[]'\''::json),
+                  '\''available_extensions'\'', COALESCE((
+                    SELECT json_agg(
+                      json_build_object(
+                        '\''name'\'', ae.name,
+                        '\''default_version'\'', ae.default_version,
+                        '\''installed_version'\'', ae.installed_version
+                      ) ORDER BY ae.name
+                    )
+                    FROM pg_catalog.pg_available_extensions ae
+                  ), '\''[]'\''::json)
+                );
+              "
+            ')"
+
+          echo "${DEST_META_JSON}" | jq empty
+          PUBLIC_SCHEMA_EXISTS="$(echo "${DEST_META_JSON}" | jq -r '.public_schema_exists')"
+          DEST_PG_SERVER_VERSION="$(echo "${DEST_META_JSON}" | jq -r '.server_version')"
+          DEST_PG_MAJOR="$(echo "${DEST_META_JSON}" | jq -r '.server_major_version')"
+          TOTAL_PUBLIC_OBJECTS="$(echo "${DEST_META_JSON}" | jq -r '.total_public_objects')"
+          PUBLIC_OBJECTS_BREAKDOWN="$(echo "${DEST_META_JSON}" | jq -c '.public_objects')"
+
+          echo "Destination PostgreSQL server: ${DEST_PG_SERVER_VERSION} (major=${DEST_PG_MAJOR})"
+          echo "Source backup PostgreSQL server: ${MANIFEST_PG_SERVER_VERSION} (major=${MANIFEST_PG_SERVER_MAJOR:-unknown})"
+
+          if [[ "${PUBLIC_SCHEMA_EXISTS}" != "true" ]]; then
+            echo "::error::Destination 'public' schema does not exist."
+            exit 1
+          fi
+
+          if [[ -n "${MANIFEST_PG_SERVER_MAJOR}" && "${DEST_PG_MAJOR}" -lt "${MANIFEST_PG_SERVER_MAJOR}" ]]; then
+            echo "::error::Destination PostgreSQL (${DEST_PG_MAJOR}) is older than backup source PostgreSQL (${MANIFEST_PG_SERVER_MAJOR})."
+            exit 1
+          fi
+
+          if [[ "${TOTAL_PUBLIC_OBJECTS}" -ne 0 ]]; then
+            echo "::error::Destination 'public' schema is not empty (total=${TOTAL_PUBLIC_OBJECTS}, breakdown=${PUBLIC_OBJECTS_BREAKDOWN}). Refusing to overwrite or drop existing objects; target must be an empty fresh Supabase PostgreSQL database."
+            exit 1
+          fi
+
+          # Verify all required extensions exist on destination in compatible versions
+          ext_error=0
+          while IFS= read -r req_ext; do
+            [[ -z "${req_ext}" ]] && continue
+            ext_name="$(echo "${req_ext}" | jq -r '.name')"
+            src_ver="$(echo "${req_ext}" | jq -r '.version')"
+            src_schema="$(echo "${req_ext}" | jq -r '.schema')"
+
+            dest_ext="$(echo "${DEST_META_JSON}" | jq -c --arg n "${ext_name}" '.installed_extensions[] | select(.name == $n)')"
+            if [[ -z "${dest_ext}" ]]; then
+              avail_ver="$(echo "${DEST_META_JSON}" | jq -r --arg n "${ext_name}" '(.available_extensions[] | select(.name == $n) | .default_version) // empty')"
+              if [[ -n "${avail_ver}" ]]; then
+                echo "::error::Required extension '${ext_name}' (source version ${src_ver}, schema '${src_schema}') is not installed on destination, but version '${avail_ver}' is available. Run: CREATE EXTENSION IF NOT EXISTS \"${ext_name}\" WITH SCHEMA \"${src_schema}\";"
+              else
+                echo "::error::Required extension '${ext_name}' (source version ${src_ver}, schema '${src_schema}') is neither installed nor available on the destination PostgreSQL server."
+              fi
+              ext_error=1
+              continue
+            fi
+
+            dest_ver="$(echo "${dest_ext}" | jq -r '.version')"
+            dest_schema="$(echo "${dest_ext}" | jq -r '.schema')"
+            src_major="${src_ver%%.*}"
+            dest_major="${dest_ver%%.*}"
+
+            if [[ "${src_major}" != "${dest_major}" ]]; then
+              echo "::error::Incompatible major version for required extension '${ext_name}': backup requires ${src_ver}, destination has ${dest_ver}."
+              ext_error=1
+              continue
+            fi
+
+            if [[ "${dest_ver}" != "${src_ver}" ]]; then
+              oldest_ver="$(printf '%s\n%s\n' "${src_ver}" "${dest_ver}" | sort -V | head -n 1)"
+              if [[ "${oldest_ver}" == "${dest_ver}" ]]; then
+                echo "::error::Destination extension '${ext_name}' version (${dest_ver}) is older than backup version (${src_ver})."
+                ext_error=1
+                continue
+              fi
+              echo "Extension '${ext_name}' compatible (source=${src_ver}, destination=${dest_ver})."
+            else
+              echo "Extension '${ext_name}' verified (${dest_ver} in schema '${dest_schema}')."
+            fi
+
+            if [[ "${dest_schema}" != "${src_schema}" ]]; then
+              echo "::warning::Extension '${ext_name}' schema differs (source='${src_schema}', destination='${dest_schema}'); schema-qualified references in views/functions/defaults may fail."
+            fi
+          done < <(echo "${REQUIRED_EXTENSIONS_JSON}" | jq -c '.[]')
+
+          if [[ "${ext_error}" -ne 0 ]]; then
+            exit 1
+          fi
+
+          # Warn if non-system extensions present on source (in public/extensions) are missing on destination
+          # (e.g. if referenced dynamically inside PL/pgSQL function bodies)
+          while IFS= read -r src_ext; do
+            [[ -z "${src_ext}" ]] && continue
+            ext_name="$(echo "${src_ext}" | jq -r '.name')"
+            ext_schema="$(echo "${src_ext}" | jq -r '.schema')"
+            [[ "${ext_name}" == "pg_stat_statements" ]] && continue
+            if [[ "${ext_schema}" != "public" && "${ext_schema}" != "extensions" ]]; then
+              continue
+            fi
+            already_req="$(echo "${REQUIRED_EXTENSIONS_JSON}" | jq -r --arg n "${ext_name}" 'any(.[]; .name == $n)')"
+            if [[ "${already_req}" == "true" ]]; then
+              continue
+            fi
+            dest_has="$(echo "${DEST_META_JSON}" | jq -r --arg n "${ext_name}" 'any(.installed_extensions[]; .name == $n)')"
+            if [[ "${dest_has}" != "true" ]]; then
+              echo "::warning::Source extension '${ext_name}' (installed in schema '${ext_schema}') is not installed on destination. If PL/pgSQL functions reference it dynamically, enable it first."
+            fi
+          done < <(echo "${SOURCE_EXTENSIONS_JSON}" | jq -c '.[]')
+
+          # 6. Restore public schema using native pg_restore with filtered TOC list
+          docker run --rm \
+            --network host \
+            -u "$(id -u):$(id -g)" \
+            -v "${WORK_DIR}:/backup:ro" \
+            -e RESTORE_DATABASE_URL \
+            -e PGSSLMODE \
+            -e PGCONNECT_TIMEOUT \
+            -e DUMP_FILE="/backup/${BACKUP_ID}.dump" \
+            -e RESTORE_TOC="/backup/restore.toc.list" \
+            "postgres:${PG_VERSION}-alpine" \
+            sh -eu -c '
+              pg_restore \
+                --dbname="$RESTORE_DATABASE_URL" \
+                --use-list="$RESTORE_TOC" \
+                --schema=public \
+                --no-owner \
+                --no-acl \
+                --exit-on-error \
+                --single-transaction \
+                --verbose \
+                "$DUMP_FILE"
+            '
+
+          echo "Restore completed successfully for backup ID: ${BACKUP_ID}"
+
+          {
+            echo "### PostgreSQL Restore Completed"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Backup ID | \`${BACKUP_ID}\` |"
+            echo "| Schema Restored | \`public\` |"
+            echo "| Archive Size (bytes) | \`${ACTUAL_SIZE}\` |"
+            echo "| SHA-256 Verified | \`${ACTUAL_SHA256}\` |"
+            echo "| Destination PG Major | \`${DEST_PG_MAJOR}\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
